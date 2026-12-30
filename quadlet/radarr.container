@@ -1,0 +1,25 @@
+# Movies.
+[Unit]
+Description=radarr
+PartOf=arr-stack.target
+RequiresMountsFor=@MEDIA_ROOT@
+
+[Container]
+ContainerName=radarr
+Image=lscr.io/linuxserver/radarr:latest
+AutoUpdate=registry
+Environment=TZ=@TZ@
+Network=arr.network
+Environment=PUID=@PUID@
+Environment=PGID=@PGID@
+Volume=@CONFIG_ROOT@/radarr:/config:z
+Volume=@MEDIA_ROOT@:/data:z
+PublishPort=7878:7878
+
+[Service]
+Restart=always
+RestartSec=10
+TimeoutStartSec=900
+
+[Install]
+WantedBy=arr-stack.target

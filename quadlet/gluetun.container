@@ -1,0 +1,43 @@
+# VPN gateway (ProtonVPN via WireGuard). qBittorrent uses this container's network,
+# so if the VPN drops it has no network and can't leak your IP.
+[Unit]
+Description=gluetun
+PartOf=arr-stack.target
+# Bring qBittorrent back whenever gluetun comes back.
+Upholds=qbittorrent.service
+
+[Container]
+ContainerName=gluetun
+Image=docker.io/qmcgaw/gluetun:latest
+AutoUpdate=registry
+Environment=TZ=@TZ@
+Network=arr.network
+PublishPort=8080:8080
+PublishPort=6881:6881
+PublishPort=6881:6881/udp
+AddCapability=NET_ADMIN NET_RAW
+AddDevice=/dev/net/tun
+Volume=@CONFIG_ROOT@/gluetun:/gluetun:z
+# Holds WIREGUARD_PRIVATE_KEY.
+EnvironmentFile=/etc/arr-stack/gluetun.env
+Environment=VPN_SERVICE_PROVIDER=protonvpn
+Environment=VPN_TYPE=wireguard
+Environment="SERVER_COUNTRIES=@VPN_SERVER_COUNTRIES@"
+Environment=VPN_PORT_FORWARDING=on
+Environment=VPN_PORT_FORWARDING_PROVIDER=protonvpn
+# ProtonVPN changes the forwarded port on reconnect; this pushes it into qBittorrent.
+Environment="VPN_PORT_FORWARDING_UP_COMMAND=/gluetun/port-sync.sh {{PORTS}}"
+Environment=FIREWALL_OUTBOUND_SUBNETS=@LAN_SUBNET@
+# The unit counts as started only once the VPN is healthy.
+HealthCmd=/gluetun-entrypoint healthcheck
+HealthInterval=10s
+HealthStartPeriod=30s
+Notify=healthy
+
+[Service]
+Restart=always
+RestartSec=10
+TimeoutStartSec=900
+
+[Install]
+WantedBy=arr-stack.target

@@ -1,0 +1,23 @@
+# Indexer manager for Radarr/Sonarr.
+[Unit]
+Description=prowlarr
+PartOf=arr-stack.target
+
+[Container]
+ContainerName=prowlarr
+Image=lscr.io/linuxserver/prowlarr:latest
+AutoUpdate=registry
+Environment=TZ=@TZ@
+Network=arr.network
+Environment=PUID=@PUID@
+Environment=PGID=@PGID@
+Volume=@CONFIG_ROOT@/prowlarr:/config:z
+PublishPort=9696:9696
+
+[Service]
+Restart=always
+RestartSec=10
+TimeoutStartSec=900
+
+[Install]
+WantedBy=arr-stack.target

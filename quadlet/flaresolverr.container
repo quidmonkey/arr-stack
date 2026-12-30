@@ -1,0 +1,22 @@
+# Solves Cloudflare challenges. In Prowlarr, add it as an indexer proxy:
+# http://flaresolverr:8191/
+[Unit]
+Description=flaresolverr
+PartOf=arr-stack.target
+
+[Container]
+ContainerName=flaresolverr
+Image=ghcr.io/flaresolverr/flaresolverr:latest
+AutoUpdate=registry
+Environment=TZ=@TZ@
+Network=arr.network
+Environment=LOG_LEVEL=info
+PublishPort=8191:8191
+
+[Service]
+Restart=always
+RestartSec=10
+TimeoutStartSec=900
+
+[Install]
+WantedBy=arr-stack.target

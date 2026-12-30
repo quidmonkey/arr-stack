@@ -22,12 +22,6 @@ config/sonarr/*
 config/jellyfin/*
 !config/jellyfin/.gitkeep
 
-config/adguard/conf/*
-!config/adguard/conf/.gitkeep
-
-config/adguard/work/*
-!config/adguard/work/.gitkeep
-
 data/torrents/*
 !data/torrents/.gitkeep
 

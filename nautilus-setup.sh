@@ -1,0 +1,348 @@
+#!/usr/bin/env bash
+# Root-level host setup for Nautilus (see nautilus-plan.md).
+# Usage:
+#   sudo ./nautilus-setup.sh all       host setup: base, partition, gpu, samba, tailscale
+#   sudo ./nautilus-setup.sh copy      copy media and config, leaving the NUC running
+#   sudo ./nautilus-setup.sh trial     test here without the VPN and qBittorrent
+#   sudo ./nautilus-setup.sh migrate   copy the stack from the NUC and start it here
+# Every step can also be run on its own, and is safe to run again.
+set -euo pipefail
+
+REPO=$(cd "$(dirname "$0")" && pwd)
+MEDIA=/var/mnt/media
+DISK=/dev/nvme0n1
+ROOT_PART=3
+MEDIA_PART=4
+MEDIA_BYTES=800000000000
+NUC_DEFAULT=quidmonkey@192.168.50.143
+LAN=192.168.50.0/24
+UNITS=/etc/containers/systemd
+SERVICES=(gluetun qbittorrent flaresolverr prowlarr radarr sonarr jellyfin)
+
+[[ $EUID -eq 0 ]] || { echo "Run with sudo." >&2; exit 1; }
+USER_NAME=${SUDO_USER:?Run with sudo from your own account}
+USER_HOME=$(getent passwd "$USER_NAME" | cut -d: -f6)
+
+die() { echo "ERROR: $*" >&2; exit 1; }
+
+base() {
+  systemctl mask sleep.target suspend.target hibernate.target hybrid-sleep.target
+  systemctl enable --now sshd
+
+  install -d /etc/plasmalogin.conf.d
+  printf '[Autologin]\nUser=%s\nSession=plasma.desktop\n' "$USER_NAME" \
+    > /etc/plasmalogin.conf.d/autologin.conf
+
+  # Start Steam with the desktop, so Remote Play works after a power-on.
+  local autostart=$USER_HOME/.config/autostart
+  if [[ ! -e $autostart/steam.desktop ]]; then
+    install -d -o "$USER_NAME" -g "$USER_NAME" "$USER_HOME/.config" "$autostart"
+    install -o "$USER_NAME" -g "$USER_NAME" -m 644 /usr/share/applications/steam.desktop "$autostart/"
+    sed -i 's|^Exec=/usr/bin/bazzite-steam %U|Exec=/usr/bin/bazzite-steam -silent %U|' "$autostart/steam.desktop"
+  fi
+
+  # The default zone already opens 1025-65535 (RDP, Sunshine, Remote Play).
+  firewall-cmd --permanent --add-service=ssh --add-service=samba
+  firewall-cmd --reload
+
+  hostnamectl set-hostname nautilus
+  # Keeps published container ports working after a firewall reload.
+  systemctl enable netavark-firewalld-reload.service
+}
+
+partition() {
+  local part=${DISK}p${ROOT_PART} media=${DISK}p${MEDIA_PART}
+  if mountpoint -q "$MEDIA"; then
+    echo "$MEDIA is already mounted; skipping."
+    return
+  fi
+  [[ -b $part ]] || die "$part not found"
+  [[ ! -e $media ]] || die "$media already exists; nothing done"
+  [[ $(findmnt -no SOURCE /var) == "$part"* ]] || die "/var is not on $part"
+
+  local sector start size end media_start new_size
+  sector=$(blockdev --getss "$DISK")
+  start=$(<"/sys/class/block/${part##*/}/start")
+  size=$(<"/sys/class/block/${part##*/}/size")
+  # sysfs counts in 512-byte units whatever the sector size is
+  [[ $sector -eq 512 ]] || die "expected 512-byte sectors"
+  end=$((start + size))
+  media_start=$(( (end - MEDIA_BYTES / sector) / 2048 * 2048 ))
+  new_size=$((media_start - start))
+  (( new_size * sector > 500000000000 )) || die "OS partition would end up under 500 GB"
+
+  echo "$part: $((size * sector / 1000000000)) GB -> $((new_size * sector / 1000000000)) GB"
+  echo "$media: new, $(( (end - media_start) * sector / 1000000000 )) GB, mounted at $MEDIA"
+  echo "This rewrites the partition table of the running system. A power cut or bug"
+  echo "here can lose everything on $DISK."
+  read -rp "Type 'shrink' to continue: " answer
+  [[ $answer == shrink ]] || die "aborted"
+
+  sfdisk -d "$DISK" > "$USER_HOME/partition-table.backup"
+  chown "$USER_NAME:" "$USER_HOME/partition-table.backup"
+
+  # Filesystem first, 1 GiB smaller than the new partition, then the partition.
+  btrfs filesystem resize "$((new_size * sector - 1073741824))" /var
+  echo ",${new_size}" | sfdisk --no-reread -N "$ROOT_PART" "$DISK"
+  partx -u --nr "$ROOT_PART" "$DISK"
+  btrfs filesystem resize max /var
+
+  echo "start=${media_start}, size=$((end - media_start)), type=linux" \
+    | sfdisk --no-reread --append "$DISK"
+  partx -a --nr "$MEDIA_PART" "$DISK" || true
+  udevadm settle
+  mkfs.btrfs -L media "$media"
+
+  echo "UUID=$(blkid -s UUID -o value "$media") $MEDIA btrfs compress=zstd:1,noatime,nofail 0 0" >> /etc/fstab
+  mkdir -p "$MEDIA"
+  systemctl daemon-reload
+  mount "$MEDIA"
+  install -d -o "$USER_NAME" -g "$USER_NAME" "$MEDIA" "$MEDIA/media" "$MEDIA/torrents"
+  echo "Media partition mounted at $MEDIA."
+}
+
+gpu() {
+  # Lets containers open the GPU and /dev/net/tun under SELinux.
+  setsebool -P container_use_devices on
+  podman run --rm --device nvidia.com/gpu=all docker.io/library/ubuntu nvidia-smi -L
+}
+
+samba() {
+  mountpoint -q "$MEDIA" || die "$MEDIA is not mounted; run 'partition' first"
+  id mediashare &>/dev/null || useradd --system --no-create-home --shell /usr/sbin/nologin mediashare
+  [[ -e /etc/samba/smb.conf.orig ]] || cp /etc/samba/smb.conf /etc/samba/smb.conf.orig
+  # Replaces the stock config, which also shares home directories and printers.
+  cat > /etc/samba/smb.conf <<CONF
+[global]
+	workgroup = WORKGROUP
+	security = user
+	passdb backend = tdbsam
+	load printers = no
+
+[media]
+	path = $MEDIA/media
+	valid users = mediashare
+	read only = yes
+CONF
+  testparm -s >/dev/null
+  setsebool -P samba_export_all_ro on
+  if ! pdbedit -u mediashare &>/dev/null; then
+    echo "Set the password for the 'mediashare' share user:"
+    smbpasswd -a mediashare
+  fi
+  systemctl enable smb
+  systemctl restart smb
+}
+
+# Value of KEY from a compose-style .env file, or the default.
+env_get() {
+  local v
+  v=$(sed -n "s/^$2=//p" "$1" | tail -1 | tr -d '\r')
+  case $v in
+    \"*\") v=${v:1:-1} ;;
+    \'*\') v=${v:1:-1} ;;
+    *) v=${v%%[[:space:]]#*}
+       v=${v%"${v##*[![:space:]]}"} ;;
+  esac
+  printf '%s' "${v:-${3-}}"
+}
+
+# Fill the @PLACEHOLDERS@ in quadlet/ from .env and install the units.
+install_units() {
+  local env=$REPO/.env config media key f k
+  [[ -f $env ]] || die "no .env; run 'migrate', or copy .env.example and fill it in"
+  config=$(env_get "$env" CONFIG_ROOT "$USER_HOME/config")
+  media=$(env_get "$env" MEDIA_ROOT "$MEDIA")
+  key=$(env_get "$env" WIREGUARD_PRIVATE_KEY)
+  [[ -n $key ]] || die "WIREGUARD_PRIVATE_KEY is empty in .env"
+  [[ $config == /* && $media == /* ]] || die "CONFIG_ROOT and MEDIA_ROOT must be absolute paths"
+
+  declare -A vars=(
+    [CONFIG_ROOT]=$config
+    [MEDIA_ROOT]=$media
+    [TZ]=$(env_get "$env" TZ America/New_York)
+    [PUID]=$(env_get "$env" PUID 1000)
+    [PGID]=$(env_get "$env" PGID 1000)
+    [VPN_SERVER_COUNTRIES]=$(env_get "$env" VPN_SERVER_COUNTRIES Netherlands)
+    [LAN_SUBNET]=$(env_get "$env" LAN_SUBNET "$LAN")
+    [JELLYFIN_URL]=$(env_get "$env" JELLYFIN_URL http://nautilus:8096)
+    [CONTAINER_DNS]=$(env_get "$env" CONTAINER_DNS 1.1.1.1)
+  )
+  local args=()
+  for k in "${!vars[@]}"; do args+=(-e "s|@$k@|${vars[$k]}|g"); done
+
+  local puid=${vars[PUID]} pgid=${vars[PGID]}
+  for f in "${SERVICES[@]}"; do install -d -o "$puid" -g "$pgid" "$config/$f"; done
+  install -d -o "$puid" -g "$pgid" "$config" "$media/media" "$media/torrents"
+  install -m 755 "$REPO/config/gluetun/port-sync.sh" "$config/gluetun/port-sync.sh"
+
+  install -d -m 700 /etc/arr-stack
+  (umask 077; printf 'WIREGUARD_PRIVATE_KEY=%s\n' "$key" > /etc/arr-stack/gluetun.env)
+
+  install -d "$UNITS"
+  for f in "$REPO"/quadlet/*.{container,network}; do
+    sed "${args[@]}" "$f" > "$UNITS/${f##*/}"
+  done
+  install -m 644 "$REPO/quadlet/arr-stack.target" /etc/systemd/system/arr-stack.target
+  systemctl daemon-reload
+}
+
+service() {
+  mountpoint -q "$MEDIA" || die "$MEDIA is not mounted"
+  read -rp "Is the stack on the NUC stopped? Both share one WireGuard key. [y/N] " answer
+  [[ $answer == [yY] ]] || die "stop it first"
+
+  install_units
+  systemctl enable arr-stack.target
+  systemctl restart arr-stack.target
+  # 'restart' on a target returns early; this waits for each service.
+  local s
+  for s in "${SERVICES[@]}"; do systemctl start "$s.service"; done
+
+  local vpn_ip home_ip
+  vpn_ip=$(podman exec qbittorrent curl -fsS --max-time 20 https://api.ipify.org) || vpn_ip=
+  home_ip=$(curl -fsS --max-time 20 https://api.ipify.org) || home_ip=
+  if [[ -n $vpn_ip && -n $home_ip && $vpn_ip != "$home_ip" ]]; then
+    echo "qBittorrent is going out through the VPN ($vpn_ip)."
+  elif [[ -n $vpn_ip && $vpn_ip == "$home_ip" ]]; then
+    systemctl stop qbittorrent.service gluetun.service
+    die "qBittorrent was using your home IP; stopped it"
+  else
+    echo "WARNING: couldn't compare IPs. Check qBittorrent's public IP before using it."
+  fi
+}
+
+# 'copy' only reads from the NUC. 'migrate' also stops its stack and starts it here.
+migrate() {
+  local mode=$1
+  shift
+  # Once the stack has run here, copying again would destroy newer data.
+  if systemctl is-enabled --quiet arr-stack.target 2>/dev/null; then
+    die "the stack is already set up here; copying from the NUC would overwrite it"
+  fi
+  mountpoint -q "$MEDIA" || die "$MEDIA is not mounted; run 'all' first"
+  local nuc=${1:-$NUC_DEFAULT} config=$USER_HOME/config
+  # One shared connection, so you're asked for the NUC password at most once.
+  local ssh=(sudo -u "$USER_NAME" ssh -o ControlMaster=auto
+             -o "ControlPath=$USER_HOME/.ssh/cm-%C" -o ControlPersist=600)
+
+  if [[ $mode == migrate ]]; then
+    echo "This stops the stack on $nuc (AdGuard keeps running) and copies it here."
+  else
+    echo "This copies from $nuc and leaves its stack running."
+  fi
+  read -rp "Continue? [y/N] " answer
+  [[ $answer == [yY] ]] || die "aborted"
+
+  local dir remote_env nuc_config nuc_media need free
+  dir=$("${ssh[@]}" "$nuc" "docker inspect -f '{{ index .Config.Labels \"com.docker.compose.project.working_dir\" }}' gluetun")
+  [[ $dir == /* ]] || die "couldn't find the stack's folder on the NUC"
+  remote_env=$(mktemp)
+  # shellcheck disable=SC2064
+  trap "rm -f '$remote_env'" EXIT
+  "${ssh[@]}" "$nuc" "cat '$dir/.env'" > "$remote_env"
+  nuc_config=$(env_get "$remote_env" CONFIG_ROOT ./config)
+  nuc_media=$(env_get "$remote_env" MEDIA_ROOT ./data)
+  [[ $nuc_config == /* ]] || nuc_config=$dir/${nuc_config#./}
+  [[ $nuc_media == /* ]] || nuc_media=$dir/${nuc_media#./}
+
+  # du counts hardlinked files once. AdGuard's folders are root-only and stay behind.
+  need=$("${ssh[@]}" "$nuc" "du -sxB1 '$nuc_media' | cut -f1")
+  free=$(df --output=avail -B1 "$MEDIA" | tail -1)
+  # Data already copied counts toward the space, so reruns still pass.
+  free=$((free + $(du -sxB1 "$MEDIA" | cut -f1)))
+  echo "Media on the NUC: $((need / 1000000000)) GB. Room here: $((free / 1000000000)) GB."
+  (( need < free )) || die "it won't fit; prune on the NUC first"
+
+  if [[ $mode == migrate ]]; then
+  # Keep the NUC from restarting these at boot, without touching AdGuard.
+  "${ssh[@]}" -t "$nuc" "cd '$dir' && docker compose stop gluetun qbittorrent flaresolverr prowlarr radarr sonarr jellyfin &&
+    if systemctl cat docker-compose-app.service >/dev/null 2>&1; then
+      sudo mkdir -p /etc/systemd/system/docker-compose-app.service.d &&
+      printf '[Service]\nExecStart=\nExecStart=/usr/bin/docker compose up -d adguardhome\nExecStop=\n' |
+        sudo tee /etc/systemd/system/docker-compose-app.service.d/adguard-only.conf >/dev/null &&
+      sudo systemctl daemon-reload
+    else
+      echo 'No docker-compose-app.service here: make sure nothing else starts the stack at boot.'
+    fi"
+  fi
+
+  # Stop any trial containers, so live databases aren't copied over.
+  systemctl stop "${SERVICES[@]/%/.service}" 2>/dev/null || true
+  # --delete keeps this an exact mirror, so nothing stale survives a later run.
+  local rsync=(rsync -aH --delete --info=progress2 -e "${ssh[*]}")
+  install -d -o "$USER_NAME" -g "$USER_NAME" "$config"
+  # --checksum: databases copied while live must not be mistaken for up to date.
+  "${rsync[@]}" --checksum --exclude=/adguard "$nuc:$nuc_config/" "$config/"
+  "${rsync[@]}" "$nuc:$nuc_media/" "$MEDIA/"
+
+  # The NUC's .env, with this machine's values.
+  local ip
+  ip=$(ip -4 route get 1.1.1.1 | sed -n 's/.* src \([0-9.]*\).*/\1/p')
+  read -rp "Nautilus's reserved IP [$ip]: " answer
+  ip=${answer:-$ip}
+  (umask 077
+   { grep -vE '^(MEDIA_ROOT|CONFIG_ROOT|LAN_SUBNET|JELLYFIN_URL)=' "$remote_env" || true
+     printf '\nMEDIA_ROOT=%s\nCONFIG_ROOT=%s\nLAN_SUBNET=%s\nJELLYFIN_URL=http://%s:8096\n' \
+       "$MEDIA" "$config" "$LAN" "$ip"
+   } > "$REPO/.env")
+  chown "$USER_NAME:" "$REPO/.env"
+
+  if [[ $mode == copy ]]; then
+    echo "Copied. The NUC is untouched and nothing was started here."
+    echo "To test this machine: sudo $0 trial. To switch over: sudo $0 migrate"
+    return
+  fi
+
+  service
+}
+
+# Everything except the VPN and qBittorrent, so the NUC can keep running.
+# Not enabled at boot, and 'copy' or 'migrate' replaces whatever changes here.
+trial() {
+  if systemctl is-enabled --quiet arr-stack.target 2>/dev/null; then
+    die "the full stack is already set up here"
+  fi
+  mountpoint -q "$MEDIA" || die "$MEDIA is not mounted"
+  install_units
+  local s
+  for s in flaresolverr prowlarr radarr sonarr jellyfin; do systemctl start "$s.service"; done
+  echo "Started. Jellyfin is on :8096, Prowlarr :9696, Radarr :7878, Sonarr :8989."
+  echo "Downloads stay on the NUC. Radarr and Sonarr will report qBittorrent as unreachable."
+}
+
+tailscale_setup() {
+  systemctl enable --now tailscaled
+  # Prints a login URL the first time. No firewall change is needed.
+  tailscale status >/dev/null 2>&1 || tailscale up
+}
+
+ssh_keys_only() {
+  [[ -s $USER_HOME/.ssh/authorized_keys ]] || die "add a key to $USER_HOME/.ssh/authorized_keys first"
+  # 00- so it wins: sshd keeps the first value it reads.
+  printf 'PasswordAuthentication no\nKbdInteractiveAuthentication no\n' \
+    > /etc/ssh/sshd_config.d/00-keys-only.conf
+  sshd -t
+  systemctl reload sshd
+}
+
+case ${1:-} in
+  all)
+    base
+    partition
+    gpu
+    samba
+    tailscale_setup
+    echo "Host setup done. Reboot, then run: sudo $0 migrate"
+    ;;
+  base) base ;;
+  partition) partition ;;
+  gpu) gpu ;;
+  samba) samba ;;
+  tailscale) tailscale_setup ;;
+  copy|migrate) migrate "$1" "${2:-}" ;;
+  trial) trial ;;
+  service) service ;;
+  ssh-keys-only) ssh_keys_only ;;
+  *) die "usage: sudo $0 <all|copy|trial|migrate|base|partition|gpu|samba|tailscale|service|ssh-keys-only>" ;;
+esac

@@ -1,0 +1,27 @@
+# No network of its own: all traffic goes through gluetun. WebUI on :8080.
+[Unit]
+Description=qbittorrent
+PartOf=arr-stack.target
+RequiresMountsFor=@MEDIA_ROOT@
+BindsTo=gluetun.service
+After=gluetun.service
+
+[Container]
+ContainerName=qbittorrent
+Image=lscr.io/linuxserver/qbittorrent:latest
+AutoUpdate=registry
+Environment=TZ=@TZ@
+Network=gluetun.container
+Environment=PUID=@PUID@
+Environment=PGID=@PGID@
+Environment=WEBUI_PORT=8080
+Volume=@CONFIG_ROOT@/qbittorrent:/config:z
+Volume=@MEDIA_ROOT@/torrents:/data/torrents:z
+
+[Service]
+Restart=always
+RestartSec=10
+TimeoutStartSec=900
+
+[Install]
+WantedBy=arr-stack.target

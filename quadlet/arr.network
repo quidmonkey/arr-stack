@@ -1,0 +1,5 @@
+# Containers reach each other by name. DNS= is the upstream resolver, set
+# explicitly so a boot race with the host's DNS can't leave containers without one.
+[Network]
+NetworkName=arr
+DNS=@CONTAINER_DNS@

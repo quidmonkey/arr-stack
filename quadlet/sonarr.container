@@ -1,0 +1,25 @@
+# TV.
+[Unit]
+Description=sonarr
+PartOf=arr-stack.target
+RequiresMountsFor=@MEDIA_ROOT@
+
+[Container]
+ContainerName=sonarr
+Image=lscr.io/linuxserver/sonarr:latest
+AutoUpdate=registry
+Environment=TZ=@TZ@
+Network=arr.network
+Environment=PUID=@PUID@
+Environment=PGID=@PGID@
+Volume=@CONFIG_ROOT@/sonarr:/config:z
+Volume=@MEDIA_ROOT@:/data:z
+PublishPort=8989:8989
+
+[Service]
+Restart=always
+RestartSec=10
+TimeoutStartSec=900
+
+[Install]
+WantedBy=arr-stack.target

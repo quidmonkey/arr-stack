@@ -1,0 +1,32 @@
+# Media server. Transcodes on the Nvidia GPU (NVENC), passed in through CDI.
+[Unit]
+Description=jellyfin
+PartOf=arr-stack.target
+# Generates the GPU's CDI spec at boot.
+After=nvidia-cdi-refresh.service
+RequiresMountsFor=@MEDIA_ROOT@
+
+[Container]
+ContainerName=jellyfin
+Image=lscr.io/linuxserver/jellyfin:latest
+AutoUpdate=registry
+Environment=TZ=@TZ@
+Network=arr.network
+Environment=PUID=@PUID@
+Environment=PGID=@PGID@
+Environment=JELLYFIN_PublishedServerUrl=@JELLYFIN_URL@
+Volume=@CONFIG_ROOT@/jellyfin:/config:z
+Volume=@MEDIA_ROOT@/media:/data/media:z
+PublishPort=8096:8096
+PublishPort=8920:8920
+PublishPort=7359:7359/udp
+PublishPort=1900:1900/udp
+AddDevice=nvidia.com/gpu=all
+
+[Service]
+Restart=always
+RestartSec=10
+TimeoutStartSec=900
+
+[Install]
+WantedBy=arr-stack.target
