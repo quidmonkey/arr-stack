@@ -43,6 +43,31 @@ The router handles this, not this machine, so rebooting here doesn't take the ho
 
 iPhones with iCloud Private Relay skip local DNS in Safari. Turn off Settings > Wi-Fi > (i) > **Limit IP Address Tracking** for the home network.
 
+## Remote Desktop and Moonlight
+
+Set up once with a monitor attached. Test with the monitor unplugged: with both it and the dummy plug connected, Remote Desktop failed (`no more input formats`) and games opened on the other screen.
+
+**Remote Desktop:** System Settings > Remote Desktop, start at login. Port 3389.
+
+**Sunshine**
+
+1. `ujust setup-sunshine enable-flatpak`. It asks for your password several times, and its errors about the rules file are expected.
+2. `systemctl --user enable --now app-dev.lizardbyte.app.Sunshine`
+3. `sudo ./nautilus-setup.sh sunshine` installs the controller rules, sets screen capture, turns off the tray pop-ups and adds Steam Big Picture.
+4. Allow the screen-sharing prompt for the dummy display, then make your account at `https://localhost:47990`. If the page doesn't load, the prompt is still waiting.
+
+**Moonlight on the Steam Deck**
+
+1. In Desktop Mode, install Moonlight from Discover and pair it with `nautilus`. Enter the PIN at `https://<nautilus-ip>:47990`, by IP address, not name.
+2. In Steam: Games > Add a Non-Steam Game, and tick Moonlight.
+3. In Gaming Mode, give it the **Gamepad With Joystick Trackpad** controller layout and start **Steam Big Picture**.
+
+Steam + X opens the keyboard. Start + Select + L1 + R1 leaves the stream.
+
+**Steam Remote Play** didn't work for Halo: Campaign Evolved (sound, no picture), even with `-pipewire` and the in-game overlay off. Use Moonlight.
+
+If a game shows the taskbar, set the panel to Auto hide (Show Panel Configuration > Visibility).
+
 ## Jellyfin away from home
 
 Tailscale runs on the host, so nothing is forwarded on the router.
@@ -61,7 +86,7 @@ sudo ./nautilus-setup.sh all       # then reboot
 sudo ./nautilus-setup.sh migrate   # optionally: migrate user@nuc-address
 ```
 
-After that, powering on is enough: the stack starts at boot without a login, and KDE logs in by itself and starts Steam.
+After that, powering on is enough: the stack starts at boot without a login, and KDE logs in by itself and starts Steam. The idle screen lock is off, so anyone at the keyboard can use the desktop.
 
 `all` turns off sleep, turns on SSH and KDE auto-login, opens the firewall, makes the 800 GB media partition, checks that containers can use the GPU, sets up the Samba share and joins Tailscale.
 
@@ -69,4 +94,4 @@ To copy ahead of time without touching the NUC's stack, run `sudo ./nautilus-set
 
 `migrate` stops the stack on the NUC (AdGuard keeps running), copies config and media, writes `.env`, starts everything here and checks that qBittorrent is using the VPN.
 
-Each part also runs alone: `base`, `partition`, `gpu`, `samba`, `tailscale`, `service`. Once your other devices' keys are in `authorized_keys`, `ssh-keys-only` turns off SSH password login.
+Each part also runs alone: `base`, `partition`, `gpu`, `samba`, `tailscale`, `service`, `sunshine`. Once your other devices' keys are in `authorized_keys`, `ssh-keys-only` turns off SSH password login.

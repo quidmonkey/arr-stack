@@ -56,6 +56,8 @@ Three ways in, so one failing doesn't lock you out:
 
 RDP and Moonlight share one desktop, so maintenance and gaming can't happen at the same time.
 
+Found on 2026-12-30: Moonlight runs Halo on the Steam Deck; Steam Remote Play gave sound but no picture. See the README for the Sunshine setup fixes.
+
 For access away from home, run Tailscale on the host (`nautilus-setup.sh tailscale`) and install it on the iPhones. Jellyfin is then at `http://nautilus:8096`. Still no port forwards.
 
 ## 5. Changes to this repo

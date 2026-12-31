@@ -33,6 +33,14 @@ base() {
   printf '[Autologin]\nUser=%s\nSession=plasma.desktop\n' "$USER_NAME" \
     > /etc/plasmalogin.conf.d/autologin.conf
 
+  # No idle lock, so a controller or remote lands on the desktop, not a password prompt.
+  sudo -u "$USER_NAME" kwriteconfig6 --file kscreenlockerrc --group Daemon --key Autolock false
+
+  # Bazzite's announcement pop-ups.
+  sudo -u "$USER_NAME" install -d "$USER_HOME/.config/autostart"
+  printf '[Desktop Entry]\nType=Application\nName=Bazzite Announcements\nHidden=true\n' |
+    sudo -u "$USER_NAME" tee "$USER_HOME/.config/autostart/bazzite-announcement.desktop" >/dev/null
+
   # Start Steam with the desktop, so Remote Play works after a power-on.
   local autostart=$USER_HOME/.config/autostart
   if [[ ! -e $autostart/steam.desktop ]]; then
@@ -40,6 +48,8 @@ base() {
     install -o "$USER_NAME" -g "$USER_NAME" -m 644 /usr/share/applications/steam.desktop "$autostart/"
     sed -i 's|^Exec=/usr/bin/bazzite-steam %U|Exec=/usr/bin/bazzite-steam -silent %U|' "$autostart/steam.desktop"
   fi
+  # Without -pipewire, Remote Play can't capture the desktop on Wayland.
+  sed -i 's|^Exec=/usr/bin/bazzite-steam -silent %U|Exec=/usr/bin/bazzite-steam -silent -pipewire %U|' "$autostart/steam.desktop"
 
   # The default zone already opens 1025-65535 (RDP, Sunshine, Remote Play).
   firewall-cmd --permanent --add-service=ssh --add-service=samba
@@ -317,6 +327,41 @@ tailscale_setup() {
   tailscale status >/dev/null 2>&1 || tailscale up
 }
 
+# Fixes on top of 'ujust setup-sunshine enable-flatpak'. Restarts Sunshine.
+sunshine_setup() {
+  local app=dev.lizardbyte.app.Sunshine
+  local dir=$USER_HOME/.var/app/$app/config/sunshine ip files tmp
+  local as_user=(sudo -u "$USER_NAME" env "XDG_RUNTIME_DIR=/run/user/$(id -u "$USER_NAME")")
+  [[ -f $dir/apps.json ]] || die "run 'ujust setup-sunshine enable-flatpak' as yourself and start Sunshine first"
+
+  # Sunshine's installer fails to write these: an apostrophe in the file breaks its quoting.
+  files=$("${as_user[@]}" flatpak info --show-location "$app")/files
+  install -m 644 "$files/share/sunshine/udev/rules.d/60-sunshine.rules" /etc/udev/rules.d/
+  udevadm control --reload-rules
+  udevadm trigger
+
+  # capture: auto-detection hangs. system_tray: stops the pop-ups.
+  # csrf: lets another device submit the pairing PIN by IP address.
+  ip=$(ip -4 route get 1.1.1.1 | sed -n 's/.* src \([0-9.]*\).*/\1/p')
+  "${as_user[@]}" touch "$dir/sunshine.conf"
+  sed -i -e '/^capture *=/d' -e '/^system_tray *=/d' -e '/^csrf_allowed_origins *=/d' "$dir/sunshine.conf"
+  printf 'capture = portal\nsystem_tray = disabled\ncsrf_allowed_origins = https://%s:47990\n' "$ip" \
+    >> "$dir/sunshine.conf"
+
+  tmp=$(mktemp)
+  jq 'if any(.apps[]; .name == "Steam Big Picture") then . else .apps += [{
+        "name": "Steam Big Picture",
+        "detached": ["setsid flatpak-spawn --host /usr/bin/bazzite-steam steam://open/bigpicture"],
+        "prep-cmd": [{"do": "", "undo": "setsid flatpak-spawn --host /usr/bin/bazzite-steam steam://close/bigpicture"}],
+        "image-path": "steam.png"}] end' "$dir/apps.json" > "$tmp"
+  cat "$tmp" > "$dir/apps.json"
+  rm -f "$tmp"
+
+  "${as_user[@]}" systemctl --user enable "app-$app"
+  "${as_user[@]}" systemctl --user restart "app-$app"
+  echo "If KDE asks to share the screen, choose the dummy display and allow it without asking again."
+}
+
 ssh_keys_only() {
   [[ -s $USER_HOME/.ssh/authorized_keys ]] || die "add a key to $USER_HOME/.ssh/authorized_keys first"
   # 00- so it wins: sshd keeps the first value it reads.
@@ -343,6 +388,7 @@ case ${1:-} in
   copy|migrate) migrate "$1" "${2:-}" ;;
   trial) trial ;;
   service) service ;;
+  sunshine) sunshine_setup ;;
   ssh-keys-only) ssh_keys_only ;;
   *) die "usage: sudo $0 <all|copy|trial|migrate|base|partition|gpu|samba|tailscale|service|ssh-keys-only>" ;;
 esac
