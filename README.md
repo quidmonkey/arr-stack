@@ -56,6 +56,8 @@ iPhones with iCloud Private Relay skip local DNS in Safari. Turn off Settings > 
 2. In Steam: Games > Add a Non-Steam Game, and tick Moonlight.
 3. In Gaming Mode, give it the **Gamepad With Joystick Trackpad** controller layout and start **Steam Big Picture**.
 
+**Pairing another device:** start pairing in Moonlight, then run `./moonlight-pair.sh <pin> appletv` on Nautilus, over SSH if you like. It saves your Sunshine login in `~/.config/moonlight-pair.curlrc` the first time.
+
 Steam + X opens the keyboard. Start + Select + L1 + R1 leaves the stream.
 
 **Steam Remote Play** didn't work for Halo: Campaign Evolved (sound, no picture), even with `-pipewire` and the in-game overlay off. Use Moonlight.
