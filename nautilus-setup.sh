@@ -380,10 +380,16 @@ sunshine_setup() {
 
   # capture: auto-detection hangs. system_tray: stops the pop-ups.
   # csrf: lets another device submit the pairing PIN by IP address.
+  # global_prep_cmd: switches the display to suit the Moonlight client, and back afterwards.
+  as_user install -m 755 "$REPO/config/sunshine/display-mode.py" "$dir/"
   as_user touch "$dir/sunshine.conf"
-  sed -i -e '/^capture *=/d' -e '/^system_tray *=/d' -e '/^csrf_allowed_origins *=/d' "$dir/sunshine.conf"
+  sed -i -e '/^global_prep_cmd *=/d' -e '/^capture *=/d' -e '/^system_tray *=/d' -e '/^csrf_allowed_origins *=/d' "$dir/sunshine.conf"
   printf 'capture = portal\nsystem_tray = disabled\ncsrf_allowed_origins = https://%s:47990\n' "$(lan_ip)" \
     >> "$dir/sunshine.conf"
+  local switch="flatpak-spawn --host $dir/display-mode.py"
+  # shellcheck disable=SC2016  # Sunshine's shell expands these, not this one.
+  printf 'global_prep_cmd = [{"do":"sh -c \\"%s on $SUNSHINE_CLIENT_WIDTH $SUNSHINE_CLIENT_HEIGHT $SUNSHINE_CLIENT_FPS\\"","undo":"%s off"}]\n' \
+    "$switch" "$switch" >> "$dir/sunshine.conf"
 
   [[ -f $dir/apps.json ]] ||
     echo '{"env":{},"apps":[{"name":"Desktop","image-path":"desktop.png"}]}' | as_user tee "$dir/apps.json" >/dev/null
@@ -404,9 +410,45 @@ sunshine_setup() {
   fi
 
   as_user flatpak permission-set kde-authorized remote-desktop "$SUNSHINE" yes
+  # No pop-up on each connection. Screencast failures still notify.
+  as_user kwriteconfig6 --file xdg-desktop-portal-kde.notifyrc \
+    --group Event/remotedesktopstarted --key Action ''
   as_user systemctl --user daemon-reload
   as_user systemctl --user enable "$unit"
   as_user systemctl --user restart "$unit"
+}
+
+# A monitor that exists only in software, on an empty port, with the modes Moonlight clients ask for.
+# See config/sunshine/make-edid.py. Takes effect after a reboot.
+VD_EDID=/etc/firmware/edid/nautilus-vd.bin
+
+virtual_display() {
+  local port=${1:-DP-2} status
+  status=$(cat /sys/class/drm/card*-"$port"/status) || die "no port named $port"
+  [[ $status == disconnected ]] || die "$port is $status; pick an empty port, or run virtual-display-remove first"
+  install -d /etc/firmware/edid
+  "$REPO/config/sunshine/make-edid.py" "$VD_EDID"
+  rpm-ostree initramfs-etc --track="$VD_EDID"
+  rpm-ostree kargs --append-if-missing=firmware_class.path=/etc/firmware \
+    --append-if-missing="drm.edid_firmware=$port:edid/${VD_EDID##*/}" \
+    --append-if-missing="video=$port:e"
+  echo "Virtual display set up on $port. Reboot to use it."
+  echo "If the picture is lost, pick the second entry in the boot menu, then run virtual-display-remove."
+}
+
+virtual_display_remove() {
+  local arg port args=()
+  for arg in $(rpm-ostree kargs); do
+    if [[ $arg == drm.edid_firmware=*"${VD_EDID##*/}" ]]; then
+      port=${arg#*=}
+      args+=("--delete-if-present=$arg" "--delete-if-present=video=${port%%:*}:e"
+        --delete-if-present=firmware_class.path=/etc/firmware)
+    fi
+  done
+  ((${#args[@]})) && rpm-ostree kargs "${args[@]}"
+  rpm-ostree initramfs-etc --untrack="$VD_EDID" || true
+  rm -f "$VD_EDID"
+  echo "Virtual display removed. Reboot to finish."
 }
 
 ssh_keys_only() {
@@ -439,6 +481,8 @@ case ${1:-} in
   trial) trial ;;
   service) service ;;
   sunshine) sunshine_setup ;;
+  virtual-display) virtual_display "${2:-}" ;;
+  virtual-display-remove) virtual_display_remove ;;
   ssh-keys-only) ssh_keys_only ;;
-  *) die "usage: sudo $0 <all|copy|trial|migrate|base|partition|gpu|samba|tailscale|sunshine|remote-desktop|service|ssh-keys-only>" ;;
+  *) die "usage: sudo $0 <all|copy|trial|migrate|base|partition|gpu|samba|tailscale|sunshine|virtual-display|virtual-display-remove|remote-desktop|service|ssh-keys-only>" ;;
 esac
