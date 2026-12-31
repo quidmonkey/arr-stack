@@ -45,14 +45,14 @@ iPhones with iCloud Private Relay skip local DNS in Safari. Turn off Settings > 
 
 ## Remote Desktop and Moonlight
 
-`sudo ./nautilus-setup.sh all` sets up both (`sunshine` and `remote-desktop` run them alone). Test with the monitor unplugged: with both it and the dummy plug connected, Remote Desktop failed (`no more input formats`) and games opened on the other screen.
+`sudo ./nautilus-setup.sh all` sets up both (`sunshine` and `remote-desktop` run them alone). Use them with the monitor unplugged, so the virtual display is the only screen: with two screens, Remote Desktop failed (`no more input formats`) and games opened on the other one.
 
 - **Remote Desktop:** port 3389, sign in with your PC account.
 - **Sunshine:** web page at `https://localhost:47990`. If it doesn't load, KDE is waiting for you to allow screen sharing on the desktop.
 
-**Display mode per device:** set the resolution and frame rate in Moonlight on each device. While it streams, Sunshine switches the dummy plug to the matching mode (`config/sunshine/display-mode.py`), then switches back. The plug's limits are 4K at 60 Hz and 1440p at 120 Hz. It has no 1280x800 mode, so the Deck gets a 16:9 picture from 1080p at 120 Hz. All devices share the one display, and HDR isn't set up.
+**Virtual display:** Sunshine streams from a software monitor, so no dummy plug is needed. `all` sets it up on an empty DisplayPort (`virtual-display` does it alone); reboot afterwards. `virtual-display-remove` undoes it. If a boot shows no picture, pick the second entry in the boot menu first.
 
-**Virtual display (for a true 1280x800 on the Deck):** `sudo ./nautilus-setup.sh virtual-display` makes a software monitor on the empty DP-2 port; reboot afterwards. Then allow screen sharing again if KDE asks, and unplug the dummy plug. `virtual-display-remove` undoes it. If a boot shows no picture, pick the second entry in the boot menu first. HDR doesn't work on a virtual display.
+**Display mode per device:** set the resolution and frame rate in Moonlight on each device. While it streams, Sunshine switches the display to match (`config/sunshine/display-mode.py`), then switches back. 1280x800 at 90 Hz, 1440p at 120 Hz and 4K at 60 Hz work; 4K at 120 Hz and HDR don't. All devices share the one display.
 
 **Moonlight on the Steam Deck**
 

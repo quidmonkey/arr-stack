@@ -423,7 +423,21 @@ sunshine_setup() {
 VD_EDID=/etc/firmware/edid/nautilus-vd.bin
 
 virtual_display() {
-  local port=${1:-DP-2} status
+  local port=${1:-} status path
+  if [[ $(rpm-ostree kargs) == *drm.edid_firmware=*"${VD_EDID##*/}"* ]]; then
+    echo "The virtual display is already set up; to move it, run virtual-display-remove first."
+    return
+  fi
+  # Unnamed: DP-2 if it is empty, else another empty DisplayPort.
+  if [[ -z $port ]]; then
+    for path in /sys/class/drm/card*-DP-2 /sys/class/drm/card*-DP-*; do
+      [[ -f $path/status && $(<"$path/status") == disconnected ]] || continue
+      port=${path##*/}
+      port=${port#*-}
+      break
+    done
+    [[ -n $port ]] || die "no empty DisplayPort for the virtual display"
+  fi
   status=$(cat /sys/class/drm/card*-"$port"/status) || die "no port named $port"
   [[ $status == disconnected ]] || die "$port is $status; pick an empty port, or run virtual-display-remove first"
   install -d /etc/firmware/edid
@@ -469,6 +483,7 @@ case ${1:-} in
     tailscale_setup
     sunshine_setup
     remote_desktop
+    virtual_display
     echo "Host setup done. Reboot, then run: sudo $0 migrate user@old-ip"
     ;;
   base) base ;;
