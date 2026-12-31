@@ -1,20 +1,17 @@
 #!/usr/bin/env bash
-# Root-level host setup for Nautilus (see nautilus-plan.md).
-# Usage:
-#   sudo ./nautilus-setup.sh all       host setup: base, partition, gpu, samba, tailscale
-#   sudo ./nautilus-setup.sh copy      copy media and config, leaving the NUC running
-#   sudo ./nautilus-setup.sh trial     test here without the VPN and qBittorrent
-#   sudo ./nautilus-setup.sh migrate   copy the stack from the NUC and start it here
+# Host setup for Nautilus, on a fresh Bazzite (KDE, Nvidia) install. See REBUILD.md.
+# Run from your own account, in the desktop session:
+#   sudo ./nautilus-setup.sh all                  everything that doesn't need the old PC
+#   sudo ./nautilus-setup.sh migrate user@old-ip  move the stack from the old PC and start it
+#   sudo ./nautilus-setup.sh copy user@old-ip     copy ahead of time, leaving the old PC running
+#   sudo ./nautilus-setup.sh trial                after 'copy': test without the VPN and qBittorrent
 # Every step can also be run on its own, and is safe to run again.
 set -euo pipefail
 
 REPO=$(cd "$(dirname "$0")" && pwd)
 MEDIA=/var/mnt/media
-DISK=/dev/nvme0n1
-ROOT_PART=3
-MEDIA_PART=4
 MEDIA_BYTES=800000000000
-NUC_DEFAULT=quidmonkey@192.168.50.143
+SUNSHINE=dev.lizardbyte.app.Sunshine
 LAN=192.168.50.0/24
 UNITS=/etc/containers/systemd
 SERVICES=(gluetun qbittorrent flaresolverr prowlarr radarr sonarr jellyfin)
@@ -24,6 +21,15 @@ USER_NAME=${SUDO_USER:?Run with sudo from your own account}
 USER_HOME=$(getent passwd "$USER_NAME" | cut -d: -f6)
 
 die() { echo "ERROR: $*" >&2; exit 1; }
+
+# Run a command as you, with access to your desktop session.
+as_user() {
+  local run
+  run=/run/user/$(id -u "$USER_NAME")
+  sudo -u "$USER_NAME" env "XDG_RUNTIME_DIR=$run" "DBUS_SESSION_BUS_ADDRESS=unix:path=$run/bus" "$@"
+}
+
+lan_ip() { ip -4 route get 1.1.1.1 | sed -n 's/.* src \([0-9.]*\).*/\1/p'; }
 
 base() {
   systemctl mask sleep.target suspend.target hibernate.target hybrid-sleep.target
@@ -61,17 +67,25 @@ base() {
 }
 
 partition() {
-  local part=${DISK}p${ROOT_PART} media=${DISK}p${MEDIA_PART}
   if mountpoint -q "$MEDIA"; then
     echo "$MEDIA is already mounted; skipping."
     return
   fi
-  [[ -b $part ]] || die "$part not found"
+  local part disk root_part media_part media last
+  part=$(findmnt -no SOURCE /var)
+  part=${part%%\[*}
+  disk=/dev/$(lsblk -no PKNAME "$part")
+  [[ -b $disk && -b $part ]] || die "couldn't find the disk holding /var"
+  root_part=$(<"/sys/class/block/${part##*/}/partition")
+  media_part=$((root_part + 1))
+  # nvme0n1 -> nvme0n1p4, sda -> sda4
+  media=${part%"$root_part"}$media_part
   [[ ! -e $media ]] || die "$media already exists; nothing done"
-  [[ $(findmnt -no SOURCE /var) == "$part"* ]] || die "/var is not on $part"
+  last=$(sfdisk -d "$disk" | grep -c '^/dev/')
+  [[ $root_part -eq $last ]] || die "$part isn't the last partition on $disk; make the media partition by hand"
 
   local sector start size end media_start new_size
-  sector=$(blockdev --getss "$DISK")
+  sector=$(blockdev --getss "$disk")
   start=$(<"/sys/class/block/${part##*/}/start")
   size=$(<"/sys/class/block/${part##*/}/size")
   # sysfs counts in 512-byte units whatever the sector size is
@@ -84,22 +98,22 @@ partition() {
   echo "$part: $((size * sector / 1000000000)) GB -> $((new_size * sector / 1000000000)) GB"
   echo "$media: new, $(( (end - media_start) * sector / 1000000000 )) GB, mounted at $MEDIA"
   echo "This rewrites the partition table of the running system. A power cut or bug"
-  echo "here can lose everything on $DISK."
+  echo "here can lose everything on $disk."
   read -rp "Type 'shrink' to continue: " answer
   [[ $answer == shrink ]] || die "aborted"
 
-  sfdisk -d "$DISK" > "$USER_HOME/partition-table.backup"
+  sfdisk -d "$disk" > "$USER_HOME/partition-table.backup"
   chown "$USER_NAME:" "$USER_HOME/partition-table.backup"
 
   # Filesystem first, 1 GiB smaller than the new partition, then the partition.
   btrfs filesystem resize "$((new_size * sector - 1073741824))" /var
-  echo ",${new_size}" | sfdisk --no-reread -N "$ROOT_PART" "$DISK"
-  partx -u --nr "$ROOT_PART" "$DISK"
+  echo ",${new_size}" | sfdisk --no-reread -N "$root_part" "$disk"
+  partx -u --nr "$root_part" "$disk"
   btrfs filesystem resize max /var
 
   echo "start=${media_start}, size=$((end - media_start)), type=linux" \
-    | sfdisk --no-reread --append "$DISK"
-  partx -a --nr "$MEDIA_PART" "$DISK" || true
+    | sfdisk --no-reread --append "$disk"
+  partx -a --nr "$media_part" "$disk" || true
   udevadm settle
   mkfs.btrfs -L media "$media"
 
@@ -199,7 +213,7 @@ install_units() {
 
 service() {
   mountpoint -q "$MEDIA" || die "$MEDIA is not mounted"
-  read -rp "Is the stack on the NUC stopped? Both share one WireGuard key. [y/N] " answer
+  read -rp "Is every other copy of this stack stopped? They share one WireGuard key. [y/N] " answer
   [[ $answer == [yY] ]] || die "stop it first"
 
   install_units
@@ -222,59 +236,44 @@ service() {
   fi
 }
 
-# 'copy' only reads from the NUC. 'migrate' also stops its stack and starts it here.
+# 'copy' only reads from the old PC. 'migrate' also stops its stack and starts it here.
+# The repo is expected at the same path on both; set OLD_REPO if it isn't.
 migrate() {
-  local mode=$1
-  shift
+  local mode=$1 old=${2:-}
+  [[ -n $old ]] || die "usage: sudo $0 $mode user@old-ip"
   # Once the stack has run here, copying again would destroy newer data.
   if systemctl is-enabled --quiet arr-stack.target 2>/dev/null; then
-    die "the stack is already set up here; copying from the NUC would overwrite it"
+    die "the stack is already set up here; copying would overwrite it"
   fi
   mountpoint -q "$MEDIA" || die "$MEDIA is not mounted; run 'all' first"
-  local nuc=${1:-$NUC_DEFAULT} config=$USER_HOME/config
-  # One shared connection, so you're asked for the NUC password at most once.
+  # One shared connection, so you're asked for the password at most once.
   local ssh=(sudo -u "$USER_NAME" ssh -o ControlMaster=auto
              -o "ControlPath=$USER_HOME/.ssh/cm-%C" -o ControlPersist=600)
 
-  if [[ $mode == migrate ]]; then
-    echo "This stops the stack on $nuc (AdGuard keeps running) and copies it here."
-  else
-    echo "This copies from $nuc and leaves its stack running."
-  fi
-  read -rp "Continue? [y/N] " answer
-  [[ $answer == [yY] ]] || die "aborted"
-
-  local dir remote_env nuc_config nuc_media need free
-  dir=$("${ssh[@]}" "$nuc" "docker inspect -f '{{ index .Config.Labels \"com.docker.compose.project.working_dir\" }}' gluetun")
-  [[ $dir == /* ]] || die "couldn't find the stack's folder on the NUC"
+  local dir=${OLD_REPO:-$REPO} remote_env old_config old_media config need free
   remote_env=$(mktemp)
   # shellcheck disable=SC2064
   trap "rm -f '$remote_env'" EXIT
-  "${ssh[@]}" "$nuc" "cat '$dir/.env'" > "$remote_env"
-  nuc_config=$(env_get "$remote_env" CONFIG_ROOT ./config)
-  nuc_media=$(env_get "$remote_env" MEDIA_ROOT ./data)
-  [[ $nuc_config == /* ]] || nuc_config=$dir/${nuc_config#./}
-  [[ $nuc_media == /* ]] || nuc_media=$dir/${nuc_media#./}
+  "${ssh[@]}" "$old" "cat '$dir/.env'" > "$remote_env" || die "no .env in $dir on $old; set OLD_REPO"
+  old_config=$(env_get "$remote_env" CONFIG_ROOT)
+  old_media=$(env_get "$remote_env" MEDIA_ROOT)
+  [[ $old_config == /* && $old_media == /* ]] || die "the old .env needs absolute CONFIG_ROOT and MEDIA_ROOT"
+  config=$USER_HOME/config
 
-  # du counts hardlinked files once. AdGuard's folders are root-only and stay behind.
-  need=$("${ssh[@]}" "$nuc" "du -sxB1 '$nuc_media' | cut -f1")
+  # du counts hardlinked files once.
+  need=$("${ssh[@]}" "$old" "du -sxB1 '$old_media' | cut -f1")
   free=$(df --output=avail -B1 "$MEDIA" | tail -1)
   # Data already copied counts toward the space, so reruns still pass.
   free=$((free + $(du -sxB1 "$MEDIA" | cut -f1)))
-  echo "Media on the NUC: $((need / 1000000000)) GB. Room here: $((free / 1000000000)) GB."
-  (( need < free )) || die "it won't fit; prune on the NUC first"
+  echo "Media on the old PC: $((need / 1000000000)) GB. Room here: $((free / 1000000000)) GB."
+  (( need < free )) || die "it won't fit; prune on the old PC first"
 
   if [[ $mode == migrate ]]; then
-  # Keep the NUC from restarting these at boot, without touching AdGuard.
-  "${ssh[@]}" -t "$nuc" "cd '$dir' && docker compose stop gluetun qbittorrent flaresolverr prowlarr radarr sonarr jellyfin &&
-    if systemctl cat docker-compose-app.service >/dev/null 2>&1; then
-      sudo mkdir -p /etc/systemd/system/docker-compose-app.service.d &&
-      printf '[Service]\nExecStart=\nExecStart=/usr/bin/docker compose up -d adguardhome\nExecStop=\n' |
-        sudo tee /etc/systemd/system/docker-compose-app.service.d/adguard-only.conf >/dev/null &&
-      sudo systemctl daemon-reload
-    else
-      echo 'No docker-compose-app.service here: make sure nothing else starts the stack at boot.'
-    fi"
+    echo "This stops the media stack on $old and copies it here."
+    read -rp "Continue? [y/N] " answer
+    [[ $answer == [yY] ]] || die "aborted"
+    "${ssh[@]}" -t "$old" "sudo systemctl disable --now arr-stack.target &&
+      sudo systemctl stop ${SERVICES[*]/%/.service}"
   fi
 
   # Stop any trial containers, so live databases aren't copied over.
@@ -283,13 +282,25 @@ migrate() {
   local rsync=(rsync -aH --delete --info=progress2 -e "${ssh[*]}")
   install -d -o "$USER_NAME" -g "$USER_NAME" "$config"
   # --checksum: databases copied while live must not be mistaken for up to date.
-  "${rsync[@]}" --checksum --exclude=/adguard "$nuc:$nuc_config/" "$config/"
-  "${rsync[@]}" "$nuc:$nuc_media/" "$MEDIA/"
+  "${rsync[@]}" --checksum "$old:$old_config/" "$config/"
+  "${rsync[@]}" "$old:$old_media/" "$MEDIA/"
 
-  # The NUC's .env, with this machine's values.
+  # Streaming logins and paired devices, so nothing needs pairing again. The screen
+  # token belongs to the old display, so it stays behind.
+  local state=.var/app/$SUNSHINE/config/sunshine
+  # A running Sunshine could write its own state back over the copy.
+  as_user systemctl --user stop "app-$SUNSHINE.service" 2>/dev/null || true
+  as_user mkdir -p "$USER_HOME/$state" "$USER_HOME/.ssh"
+  "${rsync[@]}" --exclude=portal_token --exclude='sunshine.log*' "$old:$state/" "$USER_HOME/$state/"
+  "${ssh[@]}" "$old" 'cat .ssh/authorized_keys 2>/dev/null || true' |
+    as_user sh -c 'cat >> .ssh/authorized_keys.new; touch .ssh/authorized_keys
+      sort -u .ssh/authorized_keys .ssh/authorized_keys.new -o .ssh/authorized_keys
+      rm .ssh/authorized_keys.new; chmod 600 .ssh/authorized_keys' 
+
+  # The old .env, with this machine's values.
   local ip
-  ip=$(ip -4 route get 1.1.1.1 | sed -n 's/.* src \([0-9.]*\).*/\1/p')
-  read -rp "Nautilus's reserved IP [$ip]: " answer
+  ip=$(lan_ip)
+  read -rp "This PC's reserved IP [$ip]: " answer
   ip=${answer:-$ip}
   (umask 077
    { grep -vE '^(MEDIA_ROOT|CONFIG_ROOT|LAN_SUBNET|JELLYFIN_URL)=' "$remote_env" || true
@@ -298,16 +309,19 @@ migrate() {
    } > "$REPO/.env")
   chown "$USER_NAME:" "$REPO/.env"
 
+  # Reapply this machine's settings over the copied Sunshine config.
+  sunshine_setup
+
   if [[ $mode == copy ]]; then
-    echo "Copied. The NUC is untouched and nothing was started here."
-    echo "To test this machine: sudo $0 trial. To switch over: sudo $0 migrate"
+    echo "Copied. The old PC is untouched and nothing was started here."
+    echo "To test this machine: sudo $0 trial. To switch over: sudo $0 migrate $old"
     return
   fi
 
   service
 }
 
-# Everything except the VPN and qBittorrent, so the NUC can keep running.
+# Everything except the VPN and qBittorrent, so the old PC can keep running.
 # Not enabled at boot, and 'copy' or 'migrate' replaces whatever changes here.
 trial() {
   if systemctl is-enabled --quiet arr-stack.target 2>/dev/null; then
@@ -318,7 +332,7 @@ trial() {
   local s
   for s in flaresolverr prowlarr radarr sonarr jellyfin; do systemctl start "$s.service"; done
   echo "Started. Jellyfin is on :8096, Prowlarr :9696, Radarr :7878, Sonarr :8989."
-  echo "Downloads stay on the NUC. Radarr and Sonarr will report qBittorrent as unreachable."
+  echo "Downloads stay on the old PC. Radarr and Sonarr will report qBittorrent as unreachable."
 }
 
 tailscale_setup() {
@@ -327,27 +341,52 @@ tailscale_setup() {
   tailscale status >/dev/null 2>&1 || tailscale up
 }
 
-# Fixes on top of 'ujust setup-sunshine enable-flatpak'. Restarts Sunshine.
-sunshine_setup() {
-  local app=dev.lizardbyte.app.Sunshine
-  local dir=$USER_HOME/.var/app/$app/config/sunshine ip files tmp
-  local as_user=(sudo -u "$USER_NAME" env "XDG_RUNTIME_DIR=/run/user/$(id -u "$USER_NAME")")
-  [[ -f $dir/apps.json ]] || die "run 'ujust setup-sunshine enable-flatpak' as yourself and start Sunshine first"
+remote_desktop() {
+  local data=$USER_HOME/.local/share/krdpserver
+  if [[ ! -f $data/krdp.crt ]]; then
+    as_user mkdir -p "$data"
+    as_user openssl req -x509 -newkey rsa:2048 -nodes -days 3650 -subj /CN=nautilus \
+      -keyout "$data/krdp.key" -out "$data/krdp.crt" 2>/dev/null
+  fi
+  # Sign in with your normal PC account.
+  local key value
+  for key in Autostart=true SystemUserEnabled=true "Certificate=$data/krdp.crt" "CertificateKey=$data/krdp.key"; do
+    value=${key#*=}
+    as_user kwriteconfig6 --file krdpserverrc --group General --key "${key%%=*}" "$value"
+  done
+  # Approve screen sharing ahead of time: nobody is there to click the prompt.
+  as_user flatpak permission-set kde-authorized remote-desktop org.kde.krdpserver yes
+  as_user systemctl --user enable app-org.kde.krdpserver.service
+  as_user systemctl --user restart app-org.kde.krdpserver.service
 
-  # Sunshine's installer fails to write these: an apostrophe in the file breaks its quoting.
-  files=$("${as_user[@]}" flatpak info --show-location "$app")/files
-  install -m 644 "$files/share/sunshine/udev/rules.d/60-sunshine.rules" /etc/udev/rules.d/
+  # Keep the taskbar from covering games.
+  as_user qdbus-qt6 org.kde.plasmashell /PlasmaShell org.kde.PlasmaShell.evaluateScript \
+    'panels().forEach(function(p){ p.hiding="autohide" })'
+}
+
+# Does what 'ujust setup-sunshine' does, whose installer fails to write the controller rules.
+sunshine_setup() {
+  local dir=$USER_HOME/.var/app/$SUNSHINE/config/sunshine unit=app-$SUNSHINE.service files tmp
+  flatpak info "$SUNSHINE" &>/dev/null || flatpak install --system -y flathub "$SUNSHINE"
+  files=$(flatpak info --show-location "$SUNSHINE")/files/share/sunshine
+
+  as_user mkdir -p "$USER_HOME/.config/systemd/user" "$dir"
+  as_user cp "$files/systemd/user/$unit" "$USER_HOME/.config/systemd/user/"
+  install -m 644 "$files/modules-load.d/60-sunshine.conf" /etc/modules-load.d/
+  modprobe uhid
+  install -m 644 "$files/udev/rules.d/60-sunshine.rules" /etc/udev/rules.d/
   udevadm control --reload-rules
   udevadm trigger
 
   # capture: auto-detection hangs. system_tray: stops the pop-ups.
   # csrf: lets another device submit the pairing PIN by IP address.
-  ip=$(ip -4 route get 1.1.1.1 | sed -n 's/.* src \([0-9.]*\).*/\1/p')
-  "${as_user[@]}" touch "$dir/sunshine.conf"
+  as_user touch "$dir/sunshine.conf"
   sed -i -e '/^capture *=/d' -e '/^system_tray *=/d' -e '/^csrf_allowed_origins *=/d' "$dir/sunshine.conf"
-  printf 'capture = portal\nsystem_tray = disabled\ncsrf_allowed_origins = https://%s:47990\n' "$ip" \
+  printf 'capture = portal\nsystem_tray = disabled\ncsrf_allowed_origins = https://%s:47990\n' "$(lan_ip)" \
     >> "$dir/sunshine.conf"
 
+  [[ -f $dir/apps.json ]] ||
+    echo '{"env":{},"apps":[{"name":"Desktop","image-path":"desktop.png"}]}' | as_user tee "$dir/apps.json" >/dev/null
   tmp=$(mktemp)
   jq 'if any(.apps[]; .name == "Steam Big Picture") then . else .apps += [{
         "name": "Steam Big Picture",
@@ -357,9 +396,17 @@ sunshine_setup() {
   cat "$tmp" > "$dir/apps.json"
   rm -f "$tmp"
 
-  "${as_user[@]}" systemctl --user enable "app-$app"
-  "${as_user[@]}" systemctl --user restart "app-$app"
-  echo "If KDE asks to share the screen, choose the dummy display and allow it without asking again."
+  if [[ ! -f $dir/sunshine_state.json ]]; then
+    local name password
+    read -rp "Choose a username for Sunshine's web page: " name
+    read -rsp "Password: " password; echo
+    as_user flatpak run --command=sunshine "$SUNSHINE" --creds "$name" "$password"
+  fi
+
+  as_user flatpak permission-set kde-authorized remote-desktop "$SUNSHINE" yes
+  as_user systemctl --user daemon-reload
+  as_user systemctl --user enable "$unit"
+  as_user systemctl --user restart "$unit"
 }
 
 ssh_keys_only() {
@@ -378,7 +425,9 @@ case ${1:-} in
     gpu
     samba
     tailscale_setup
-    echo "Host setup done. Reboot, then run: sudo $0 migrate"
+    sunshine_setup
+    remote_desktop
+    echo "Host setup done. Reboot, then run: sudo $0 migrate user@old-ip"
     ;;
   base) base ;;
   partition) partition ;;
@@ -386,9 +435,10 @@ case ${1:-} in
   samba) samba ;;
   tailscale) tailscale_setup ;;
   copy|migrate) migrate "$1" "${2:-}" ;;
+  remote-desktop) remote_desktop ;;
   trial) trial ;;
   service) service ;;
   sunshine) sunshine_setup ;;
   ssh-keys-only) ssh_keys_only ;;
-  *) die "usage: sudo $0 <all|copy|trial|migrate|base|partition|gpu|samba|tailscale|service|ssh-keys-only>" ;;
+  *) die "usage: sudo $0 <all|copy|trial|migrate|base|partition|gpu|samba|tailscale|sunshine|remote-desktop|service|ssh-keys-only>" ;;
 esac

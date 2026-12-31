@@ -4,7 +4,7 @@ My media stack: Gluetun (ProtonVPN) + qBittorrent, Prowlarr, FlareSolverr, Radar
 
 ## Bringing it up on a new machine
 
-On Nautilus (Bazzite), `nautilus-setup.sh` does the work: see [Nautilus host setup](#nautilus-host-setup). Coming from the NUC, `migrate` brings `.env` and app state with it, so the steps below are only for a fresh start.
+On Nautilus (Bazzite), `nautilus-setup.sh` does the work: see [REBUILD.md](REBUILD.md). `migrate` brings `.env` and app state with it, so the steps below are only for a fresh start.
 
 1. `sudo ./nautilus-setup.sh all`, then reboot.
 2. `cp .env.example .env` and fill it in:
@@ -45,16 +45,10 @@ iPhones with iCloud Private Relay skip local DNS in Safari. Turn off Settings > 
 
 ## Remote Desktop and Moonlight
 
-Set up once with a monitor attached. Test with the monitor unplugged: with both it and the dummy plug connected, Remote Desktop failed (`no more input formats`) and games opened on the other screen.
+`sudo ./nautilus-setup.sh all` sets up both (`sunshine` and `remote-desktop` run them alone). Test with the monitor unplugged: with both it and the dummy plug connected, Remote Desktop failed (`no more input formats`) and games opened on the other screen.
 
-**Remote Desktop:** System Settings > Remote Desktop, start at login. Port 3389.
-
-**Sunshine**
-
-1. `ujust setup-sunshine enable-flatpak`. It asks for your password several times, and its errors about the rules file are expected.
-2. `systemctl --user enable --now app-dev.lizardbyte.app.Sunshine`
-3. `sudo ./nautilus-setup.sh sunshine` installs the controller rules, sets screen capture, turns off the tray pop-ups and adds Steam Big Picture.
-4. Allow the screen-sharing prompt for the dummy display, then make your account at `https://localhost:47990`. If the page doesn't load, the prompt is still waiting.
+- **Remote Desktop:** port 3389, sign in with your PC account.
+- **Sunshine:** web page at `https://localhost:47990`. If it doesn't load, KDE is waiting for you to allow screen sharing on the desktop.
 
 **Moonlight on the Steam Deck**
 
@@ -72,26 +66,21 @@ If a game shows the taskbar, set the panel to Auto hide (Show Panel Configuratio
 
 Tailscale runs on the host, so nothing is forwarded on the router.
 
-1. `sudo ./nautilus-setup.sh all` (or just `tailscale`) prints a login URL. Open it.
+1. `sudo ./nautilus-setup.sh tailscale` (part of `all`) prints a login URL. Open it.
 2. In the Tailscale admin console, disable key expiry for `nautilus`, so it doesn't drop off after a few months.
 3. On the iPhone, install Tailscale, sign in to the same account and connect.
 4. In the Jellyfin app, use `http://nautilus:8096` (MagicDNS). This works at home too while Tailscale is on.
 
 ## Nautilus host setup
 
-Two commands, run in a terminal. They stop to ask before anything risky and can be run again.
+See [REBUILD.md](REBUILD.md) for a new machine. `nautilus-setup.sh` does the steps that need root; run it from your desktop session.
 
-```
-sudo ./nautilus-setup.sh all       # then reboot
-sudo ./nautilus-setup.sh migrate   # optionally: migrate user@nuc-address
-```
+| Command | What it does |
+|---|---|
+| `all` | Sleep off, SSH, auto-login, firewall, media partition, GPU, Samba, Tailscale, Sunshine, Remote Desktop |
+| `migrate user@old-ip` | Stops the old PC's stack, copies everything and starts it here |
+| `copy user@old-ip`, then `trial` | Test here while the old PC keeps running |
+| `service` | Applies changes to `.env` or `quadlet/` and restarts the stack |
+| `ssh-keys-only` | Turns off SSH password login |
 
-After that, powering on is enough: the stack starts at boot without a login, and KDE logs in by itself and starts Steam. The idle screen lock is off, so anyone at the keyboard can use the desktop.
-
-`all` turns off sleep, turns on SSH and KDE auto-login, opens the firewall, makes the 800 GB media partition, checks that containers can use the GPU, sets up the Samba share and joins Tailscale.
-
-To copy ahead of time without touching the NUC's stack, run `sudo ./nautilus-setup.sh copy`. It starts nothing here, and `migrate` later only transfers what changed. Then `sudo ./nautilus-setup.sh trial` starts everything except the VPN and qBittorrent, so you can test while the NUC keeps running. Settings changed during a trial are replaced by the next copy.
-
-`migrate` stops the stack on the NUC (AdGuard keeps running), copies config and media, writes `.env`, starts everything here and checks that qBittorrent is using the VPN.
-
-Each part also runs alone: `base`, `partition`, `gpu`, `samba`, `tailscale`, `service`, `sunshine`. Once your other devices' keys are in `authorized_keys`, `ssh-keys-only` turns off SSH password login.
+Each part of `all` also runs alone: `base`, `partition`, `gpu`, `samba`, `tailscale`, `sunshine`, `remote-desktop`.
