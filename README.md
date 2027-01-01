@@ -54,6 +54,8 @@ iPhones with iCloud Private Relay skip local DNS in Safari. Turn off Settings > 
 
 **Display mode per device:** set the resolution and frame rate in Moonlight on each device. While it streams, Sunshine switches the display to match (`config/sunshine/display-mode.py`), then switches back. 1280x800 at 90 Hz, 1440p at 120 Hz and 4K at 60 Hz work; 4K at 120 Hz and HDR don't. All devices share the one display.
 
+**Controllers:** Sunshine picks the emulated pad from the type each client reports. A DualSense should stay a DualSense; the Steam Controller and Steam Deck controls appear as an Xbox pad. By default, Sunshine treats any pad with a gyro as a DualSense, so the script turns that off (`motion_as_ds4`, `touchpad_as_ds4`). The host gets no gyro from Xbox pads: for gyro aiming, map it to mouse in Steam Input on the client. Not yet tested with a controller; the LG C2 is untested too.
+
 **Moonlight on the Steam Deck**
 
 1. In Desktop Mode, install Moonlight from Discover and pair it with `nautilus`. Enter the PIN at `https://<nautilus-ip>:47990`, by IP address, not name.

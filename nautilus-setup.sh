@@ -380,12 +380,14 @@ sunshine_setup() {
 
   # capture: auto-detection hangs. system_tray: stops the pop-ups.
   # csrf: lets another device submit the pairing PIN by IP address.
+  # *_as_ds4: a gyro or touchpad (Steam Controller, Deck) doesn't mean a DualSense.
   # global_prep_cmd: switches the display to suit the Moonlight client, and back afterwards.
   as_user install -m 755 "$REPO/config/sunshine/display-mode.py" "$dir/"
   as_user touch "$dir/sunshine.conf"
-  sed -i -e '/^global_prep_cmd *=/d' -e '/^capture *=/d' -e '/^system_tray *=/d' -e '/^csrf_allowed_origins *=/d' "$dir/sunshine.conf"
+  sed -i -e '/^global_prep_cmd *=/d' -e '/^capture *=/d' -e '/^system_tray *=/d' -e '/^csrf_allowed_origins *=/d' -e '/^motion_as_ds4 *=/d' -e '/^touchpad_as_ds4 *=/d' "$dir/sunshine.conf"
   printf 'capture = portal\nsystem_tray = disabled\ncsrf_allowed_origins = https://%s:47990\n' "$(lan_ip)" \
     >> "$dir/sunshine.conf"
+  printf 'motion_as_ds4 = disabled\ntouchpad_as_ds4 = disabled\n' >> "$dir/sunshine.conf"
   local switch="flatpak-spawn --host $dir/display-mode.py"
   # shellcheck disable=SC2016  # Sunshine's shell expands these, not this one.
   printf 'global_prep_cmd = [{"do":"sh -c \\"%s on $SUNSHINE_CLIENT_WIDTH $SUNSHINE_CLIENT_HEIGHT $SUNSHINE_CLIENT_FPS\\"","undo":"%s off"}]\n' \
